@@ -1,3 +1,8 @@
+release 7.1.8
+-------------
+* Asset Browser Window resize and drag behavior optimisation on Windows and MacOS.
+
+
 release 7.1.7
 -------------
 * Added latest parts up to the Holiday Expedition Redux 2026. (Hulk, Slime, and Decal parts)

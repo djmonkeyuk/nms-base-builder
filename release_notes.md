@@ -1,4 +1,4 @@
-release 7.1.6
+release 7.1.7
 -------------
 * Added latest parts up to the Holiday Expedition Redux 2026. (Hulk, Slime, and Decal parts)
 * New native Blender Asset Browser. Ported 1 to 1 from the previous implementation. Parts, Prefabs, and Prefab-Share are all still available.

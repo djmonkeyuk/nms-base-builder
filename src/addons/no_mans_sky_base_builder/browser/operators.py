@@ -369,8 +369,17 @@ class NMS_OT_browser_open_window(bpy.types.Operator):
         if existing is not None:
             self.report({"INFO"}, "The asset browser window is already open")
             return {"FINISHED"}
+        from . import native_window
+
         before = {window.as_pointer() for window in window_manager.windows}
-        if not _open_sized_window(context):
+        # Kept above Blender and sized through the OS where it can be reached
+        # (Windows, macOS, X11). Otherwise the Show Render trick sets the size,
+        # but that window can fall behind Blender.
+        os_windows = native_window.snapshot()
+        if os_windows is not None:
+            bpy.ops.wm.window_new()
+            native_window.adopt_new_window(os_windows, WINDOW_WIDTH, WINDOW_HEIGHT)
+        elif not _open_sized_window(context):
             bpy.ops.wm.window_new()
         window = next(
             (window for window in window_manager.windows if window.as_pointer() not in before),

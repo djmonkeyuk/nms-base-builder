@@ -11,6 +11,7 @@ is used, so Blender's autosave keeps working while the window is open.
 import bpy
 import blf
 import gpu
+from bpy.props import StringProperty
 from gpu_extras.batch import batch_for_shader
 
 from . import operators as ops
@@ -330,6 +331,10 @@ def wrap_text(text, width, size, max_lines):
 
 
 # View ---
+# tree_category before the first draw, distinct from any category name or None.
+_NO_CATEGORY = object()
+
+
 class BrowserView:
     """Per-window layout, scroll and hover state."""
 
@@ -352,9 +357,13 @@ class BrowserView:
         # (mode, category, title) so a "Walls" folded in one category stays
         # open in another. Session only, like the sidebar tree.
         self.collapsed = set()
-        self.tree_ready = False
-        # Prefab Share detail panel width (unscaled), None until read from the store.
+        # The category the tree last opened for the selection. When another is
+        # selected, this one closes and the new one opens. Categories opened
+        # with the disclosure triangle stay as they are.
+        self.tree_category = _NO_CATEGORY
+        # Panel widths (unscaled), None until read from the store.
         self.share_panel_width = None
+        self.sidebar_width = None
 
     # Hit testing ---
     def add_hit(self, x, y, width, height, action):
@@ -390,7 +399,12 @@ class BrowserView:
 
         gpu.state.blend_set("ALPHA")
         draw_rect(0, 0, region.width, region.height, T.BACKGROUND)
-        sidebar_width = int(190 * ui)
+        if self.sidebar_width is None:
+            self.sidebar_width = store.sidebar_width()
+        low, _, high = store.SIDEBAR_WIDTH
+        sidebar_width = max(low, min(high, self.sidebar_width)) * ui
+        # Never so wide that the grid has no room beside it.
+        sidebar_width = int(max(low * ui, min(sidebar_width, region.width - 240 * ui)))
         sidebar_margin = int(6 * ui)
         self.draw_sidebar(region, ui, browser, sidebar_width, sidebar_margin)
 
@@ -400,6 +414,7 @@ class BrowserView:
             self.draw_share(region, ui, x0, x1)
         else:
             self.draw_items(region, ui, browser, x0, x1)
+        self.draw_sidebar_splitter(region, ui, sidebar_width, sidebar_margin)
         gpu.state.blend_set("NONE")
 
     def draw_sidebar(self, region, ui, browser, width, margin=0):
@@ -416,10 +431,15 @@ class BrowserView:
         active_category = browser.category_name()
         active_sub = browser.subcategory_name()
         in_categories = not searching and browser.mode == "CATEGORY"
-        if not self.tree_ready:
-            # Start with the current category open.
-            self.expanded.add(active_category)
-            self.tree_ready = True
+        if active_category != self.tree_category:
+            # Follow the selection: close the category opened for the last one,
+            # open the new one. Selecting a sub category of another category
+            # counts as selecting that category.
+            if self.tree_category is not _NO_CATEGORY:
+                self.expanded.discard(self.tree_category)
+            if active_category is not None:
+                self.expanded.add(active_category)
+            self.tree_category = active_category
 
         row_height = 32 * ui
         sub_height = 20 * ui
@@ -540,6 +560,14 @@ class BrowserView:
         self.add_hit(0, 0, margin + width, region.height, ("sidebar", None))
         # Sidebar background hit goes first so entries are found before it.
         self.hits.insert(0, self.hits.pop())
+
+    def draw_sidebar_splitter(self, region, ui, width, margin):
+        """Drag the sidebar's right edge to resize it. Drawn after the content so
+        its hit area, which reaches into the gap before the grid, comes first."""
+        grip_x, grip_width = margin + width - 2 * ui, 8 * ui
+        if self.hovered(grip_x, 0, grip_width, region.height) or self.hover == ("sidebar_resize", None):
+            draw_rect(margin + width - 1, margin, 2 * ui, max(0, region.height - 2 * margin), T.ACCENT)
+        self.add_hit(grip_x, 0, grip_width, region.height, ("sidebar_resize", None))
 
     def draw_items(self, region, ui, browser, x0, x1):
         catalog = get_catalog()
@@ -1011,9 +1039,9 @@ class NMS_OT_browser_event(bpy.types.Operator):
 
         if event.type == "MOUSEMOVE":
             if action != view.hover:
-                if kind == "share_resize":
+                if kind in RESIZE_PANELS:
                     context.window.cursor_set("MOVE_X")
-                elif view.hover == ("share_resize", None):
+                elif view.hover is not None and view.hover[0] in RESIZE_PANELS:
                     context.window.cursor_set("DEFAULT")
                 view.hover = action
             context.area.tag_redraw()
@@ -1098,8 +1126,8 @@ class NMS_OT_browser_event(bpy.types.Operator):
             bpy.ops.nms.browser_share_open(thread_id=value)
         elif kind == "scrollbar":
             bpy.ops.nms.browser_scroll_drag("INVOKE_DEFAULT")
-        elif kind == "share_resize":
-            bpy.ops.nms.browser_share_resize("INVOKE_DEFAULT")
+        elif kind in RESIZE_PANELS:
+            bpy.ops.nms.browser_panel_resize("INVOKE_DEFAULT", panel=kind)
         else:
             return {"PASS_THROUGH"}
         context.area.tag_redraw()
@@ -1138,21 +1166,33 @@ class NMS_OT_browser_scroll_drag(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
-class NMS_OT_browser_share_resize(bpy.types.Operator):
-    """Drag to resize the Prefab Share detail panel"""
+# Resizable panels by splitter hit kind:
+# (BrowserView attribute, store getter, store setter, limits, direction).
+# Direction is +1 when dragging right makes the panel wider.
+RESIZE_PANELS = {
+    "share_resize": ("share_panel_width", store.share_panel_width, store.set_share_panel_width, store.SHARE_PANEL_WIDTH, -1),
+    "sidebar_resize": ("sidebar_width", store.sidebar_width, store.set_sidebar_width, store.SIDEBAR_WIDTH, 1),
+}
 
-    bl_idname = "nms.browser_share_resize"
-    bl_label = "Resize Prefab Share Panel"
+
+class NMS_OT_browser_panel_resize(bpy.types.Operator):
+    """Drag to resize a browser panel"""
+
+    bl_idname = "nms.browser_panel_resize"
+    bl_label = "Resize Asset Browser Panel"
     bl_options = {"INTERNAL"}
+
+    panel: StringProperty(default="sidebar_resize")
 
     def invoke(self, context, event):
         view = view_for(context)
-        if view is None:
+        if view is None or self.panel not in RESIZE_PANELS:
             return {"CANCELLED"}
         self._view = view
+        self._attribute, get_width, self._set_width, self._limits, self._direction = RESIZE_PANELS[self.panel]
         self._ui = context.preferences.system.ui_scale
         self._start_x = event.mouse_region_x
-        self._start_width = view.share_panel_width or store.share_panel_width()
+        self._start_width = getattr(view, self._attribute) or get_width()
         context.window.cursor_modal_set("MOVE_X")
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
@@ -1160,18 +1200,17 @@ class NMS_OT_browser_share_resize(bpy.types.Operator):
     def _finish(self, context, keep):
         context.window.cursor_modal_restore()
         if keep:
-            store.set_share_panel_width(self._view.share_panel_width)
+            self._set_width(getattr(self._view, self._attribute))
         else:
-            self._view.share_panel_width = self._start_width
+            setattr(self._view, self._attribute, self._start_width)
         if context.area:
             context.area.tag_redraw()
 
     def modal(self, context, event):
         if event.type == "MOUSEMOVE":
-            # The panel sits on the right, so dragging left makes it wider.
-            low, _, high = store.SHARE_PANEL_WIDTH
-            width = self._start_width + (self._start_x - event.mouse_region_x) / self._ui
-            self._view.share_panel_width = max(low, min(high, width))
+            low, _, high = self._limits
+            width = self._start_width + self._direction * (event.mouse_region_x - self._start_x) / self._ui
+            setattr(self._view, self._attribute, max(low, min(high, width)))
             if context.area:
                 context.area.tag_redraw()
             return {"RUNNING_MODAL"}
@@ -1184,10 +1223,10 @@ class NMS_OT_browser_share_resize(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
-classes = (NMS_OT_browser_event, NMS_OT_browser_scroll_drag, NMS_OT_browser_share_resize)
+classes = (NMS_OT_browser_event, NMS_OT_browser_scroll_drag, NMS_OT_browser_panel_resize)
 
 # Act on press (they start a drag), everything else in CLICK_KINDS on release.
-DRAG_KINDS = {"scrollbar", "share_resize"}
+DRAG_KINDS = {"scrollbar", *RESIZE_PANELS}
 CLICK_KINDS = {
     "item",
     "variants",

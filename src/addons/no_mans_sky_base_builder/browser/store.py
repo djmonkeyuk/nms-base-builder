@@ -196,20 +196,37 @@ def thumbnail_size(step=None):
     return THUMBNAIL_SIZES[max(0, step - 1)]
 
 
-# Prefab Share detail panel width, in unscaled pixels.
+# Resizable panel widths as (min, default, max), in unscaled pixels.
 SHARE_PANEL_WIDTH = (160, 240, 600)
+SIDEBAR_WIDTH = (140, 190, 420)
 
 
-def share_panel_width():
-    low, default, high = SHARE_PANEL_WIDTH
-    width = load().get("share_panel_width")
+def _panel_width(key, limits):
+    low, default, high = limits
+    width = load().get(key)
     if not isinstance(width, (int, float)):
         return default
     return max(low, min(high, int(width)))
 
 
-def set_share_panel_width(width):
-    low, _, high = SHARE_PANEL_WIDTH
+def _set_panel_width(key, limits, width):
+    low, _, high = limits
     width = max(low, min(high, int(width)))
-    if width != load().get("share_panel_width"):
-        _update("share_panel_width", width)
+    if width != load().get(key):
+        _update(key, width)
+
+
+def share_panel_width():
+    return _panel_width("share_panel_width", SHARE_PANEL_WIDTH)
+
+
+def set_share_panel_width(width):
+    _set_panel_width("share_panel_width", SHARE_PANEL_WIDTH, width)
+
+
+def sidebar_width():
+    return _panel_width("sidebar_width", SIDEBAR_WIDTH)
+
+
+def set_sidebar_width(width):
+    _set_panel_width("sidebar_width", SIDEBAR_WIDTH, width)

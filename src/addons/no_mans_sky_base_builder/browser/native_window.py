@@ -5,8 +5,10 @@ the OS:
 
 - Windows: wm.window_new already makes the new window owned by the current
   one, which Windows keeps above it. Only the size is set here.
-- macOS: the new NSWindow is added as a child window of the current one,
-  as Blender does for its own dialogs (without their focus lock).
+- macOS: the new NSWindow gets the floating window level and hides while
+  Blender isn't the active app, like a tool palette. It isn't made a child
+  window: AppKit moves child windows on Blender's main thread, so dragging
+  one only updates as often as Blender's loop runs (about 10 times a second).
 - Linux on X11: the new window is marked transient for the current one, as
   Blender does for its own dialogs.
 - Linux on native Wayland: only Blender's own connection can set a parent,
@@ -79,7 +81,7 @@ class _NSSize(ctypes.Structure):
     _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
 
 
-NS_WINDOW_ABOVE = 1
+NS_FLOATING_WINDOW_LEVEL = 3
 NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY = 1 << 8
 
 
@@ -124,8 +126,10 @@ class _Cocoa:
 
     def adopt(self, parent, window, width, height):
         if parent and parent != window:
-            self.send(None, parent, b"addChildWindow:ordered:", (ctypes.c_void_p, window), (ctypes.c_long, NS_WINDOW_ABOVE))
-            # Lets it show over its parent in full screen, as Blender does for dialogs.
+            # Above Blender's windows, and out of the way when another app is active.
+            self.send(None, window, b"setLevel:", (ctypes.c_long, NS_FLOATING_WINDOW_LEVEL))
+            self.send(None, window, b"setHidesOnDeactivate:", (ctypes.c_bool, True))
+            # Lets it show over Blender in full screen, as Blender does for dialogs.
             self.send(None, window, b"setCollectionBehavior:", (ctypes.c_ulong, NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY))
         # In points, so only Blender's UI scale applies.
         scale = bpy.context.preferences.system.ui_scale

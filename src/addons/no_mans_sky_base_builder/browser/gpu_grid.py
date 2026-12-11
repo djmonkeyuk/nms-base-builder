@@ -8,9 +8,12 @@ operator only polls true inside a browser area. No long-running modal operator
 is used, so Blender's autosave keeps working while the window is open.
 """
 
+import time
+
 import bpy
 import blf
 import gpu
+from mathutils import Matrix
 from bpy.props import StringProperty
 from gpu_extras.batch import batch_for_shader
 
@@ -193,19 +196,60 @@ def _shader(name):
     return gpu.shader.from_builtin(name)
 
 
+# Unit shapes, made once and moved into place with the model view matrix, so
+# drawing a shape doesn't allocate new GPU buffers every time.
+_unit_batches = {}
+_QUAD_INDICES = ((0, 1, 2), (0, 2, 3))
+
+
+def _unit_batch(key):
+    batch = _unit_batches.get(key)
+    if batch is not None:
+        return batch
+    if key == "rect":
+        batch = batch_for_shader(
+            _shader("UNIFORM_COLOR"), "TRIS", {"pos": ((0, 0), (1, 0), (1, 1), (0, 1))}, indices=_QUAD_INDICES
+        )
+    elif key == "image":
+        batch = batch_for_shader(
+            _shader("IMAGE"),
+            "TRIS",
+            {"pos": ((0, 0), (1, 0), (1, 1), (0, 1)), "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1))},
+            indices=_QUAD_INDICES,
+        )
+    elif key == "screen":
+        # Covers the viewport with identity matrices, texel centres on pixel centres.
+        batch = batch_for_shader(
+            _shader("IMAGE"),
+            "TRIS",
+            {"pos": ((-1, -1), (1, -1), (1, 1), (-1, 1)), "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1))},
+            indices=_QUAD_INDICES,
+        )
+    elif key == "triangle_down":
+        # draw_triangle's points relative to (x, center_y), in units of size.
+        batch = batch_for_shader(_shader("UNIFORM_COLOR"), "TRIS", {"pos": ((0, 0.3), (1, 0.3), (0.5, -0.3))})
+    elif key == "triangle_right":
+        batch = batch_for_shader(_shader("UNIFORM_COLOR"), "TRIS", {"pos": ((0.2, 0.5), (0.2, -0.5), (0.9, 0))})
+    else:
+        raise KeyError(key)
+    _unit_batches[key] = batch
+    return batch
+
+
+def _draw_unit(key, shader, x, y, scale_x, scale_y):
+    with gpu.matrix.push_pop():
+        gpu.matrix.translate((x, y))
+        gpu.matrix.scale((scale_x, scale_y))
+        _unit_batch(key).draw(shader)
+
+
 def draw_rect(x, y, width, height, color):
     shader = _shader("UNIFORM_COLOR")
-    batch = batch_for_shader(
-        shader,
-        "TRIS",
-        {"pos": ((x, y), (x + width, y), (x + width, y + height), (x, y + height))},
-        indices=((0, 1, 2), (0, 2, 3)),
-    )
     # blf resets blending after drawing text, so set it for every draw.
     gpu.state.blend_set("ALPHA")
     shader.bind()
     shader.uniform_float("color", color)
-    batch.draw(shader)
+    _draw_unit("rect", shader, x, y, width, height)
 
 
 def fill_rect(x, y, width, height, color):
@@ -225,17 +269,11 @@ def draw_outline(x, y, width, height, color, thickness=1):
 
 def draw_triangle(x, center_y, size, pointing_down, color):
     """Small disclosure triangle, pointing right or down."""
-    half = size / 2
-    if pointing_down:
-        points = ((x, center_y + half * 0.6), (x + size, center_y + half * 0.6), (x + half, center_y - half * 0.6))
-    else:
-        points = ((x + size * 0.2, center_y + half), (x + size * 0.2, center_y - half), (x + size * 0.9, center_y))
     shader = _shader("UNIFORM_COLOR")
-    batch = batch_for_shader(shader, "TRIS", {"pos": points})
     gpu.state.blend_set("ALPHA")
     shader.bind()
     shader.uniform_float("color", color)
-    batch.draw(shader)
+    _draw_unit("triangle_down" if pointing_down else "triangle_right", shader, x, center_y, size, size)
 
 
 def draw_texture(texture, x, y, width, height, fill=False):
@@ -262,6 +300,13 @@ def draw_texture(texture, x, y, width, height, fill=False):
     x += (width - draw_width) / 2
     y += (height - draw_height) / 2
     shader = _shader("IMAGE")
+    gpu.state.blend_set("ALPHA")
+    shader.bind()
+    shader.uniform_sampler("image", texture)
+    if (u0, v0, u1, v1) == (0.0, 0.0, 1.0, 1.0):
+        _draw_unit("image", shader, x, y, draw_width, draw_height)
+        return
+    # Cropped (fill), only for the few prefab-share images.
     batch = batch_for_shader(
         shader,
         "TRIS",
@@ -269,11 +314,8 @@ def draw_texture(texture, x, y, width, height, fill=False):
             "pos": ((x, y), (x + draw_width, y), (x + draw_width, y + draw_height), (x, y + draw_height)),
             "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
         },
-        indices=((0, 1, 2), (0, 2, 3)),
+        indices=_QUAD_INDICES,
     )
-    gpu.state.blend_set("ALPHA")
-    shader.bind()
-    shader.uniform_sampler("image", texture)
     batch.draw(shader)
 
 
@@ -364,6 +406,17 @@ class BrowserView:
         # Panel widths (unscaled), None until read from the store.
         self.share_panel_width = None
         self.sidebar_width = None
+        # Window move cache, see _draw_while_moving.
+        self.window_position = None
+        self.move_frame = None
+        self.move_frame_key = None
+        self.last_move = 0.0
+        self.settle_pending = False
+
+    def release_move_frame(self):
+        # (texture, framebuffer), freed with the last reference.
+        self.move_frame = None
+        self.move_frame_key = None
 
     # Hit testing ---
     def add_hit(self, x, y, width, height, action):
@@ -968,12 +1021,98 @@ def _draw_callback():
         return
     space.hide_regions_later(area)
     try:
-        view.draw(context)
+        if not _draw_while_moving(context, view):
+            view.draw(context)
     except Exception as error:  # Never let a draw error spam every redraw silently.
         import traceback
 
         traceback.print_exc()
         draw_text("Asset browser error: {}".format(error), 10, 10, 12, (1, 0.4, 0.4, 1))
+
+
+# While a window is dragged, macOS and Windows have Blender redraw it on every
+# move step, before anything else runs, so the drag can only go as fast as a
+# frame draws. Nothing in the browser changes from moving it, so the first
+# move frame is drawn into an offscreen buffer and the rest copy that. Once the
+# window has been still for MOVE_SETTLE_SECONDS it gets one normal redraw, which
+# frees the buffer, so anything that changed during the drag is shown.
+MOVE_SETTLE_SECONDS = 0.2
+
+
+def _draw_while_moving(context, view):
+    """Draw a move frame and return True, or return False for a normal draw."""
+    window, region = context.window, context.region
+    if window is None or region is None:
+        return False
+    position = (window.x, window.y)
+    moved = view.window_position is not None and position != view.window_position
+    view.window_position = position
+    if not moved:
+        view.release_move_frame()
+        return False
+
+    view.last_move = time.monotonic()
+    _settle_after_move(view)
+    width, height = region.width, region.height
+    key = (width, height, context.preferences.system.ui_scale)
+    if view.move_frame is not None and view.move_frame_key != key:
+        # Resizing from a left or top edge moves the window too. Every frame
+        # differs then, so draw normally.
+        view.release_move_frame()
+        return False
+    if view.move_frame is None:
+        # A texture and framebuffer rather than a GPUOffScreen: making an
+        # offscreen unbinds the region's framebuffer, these leave it bound.
+        try:
+            texture = gpu.types.GPUTexture((width, height), format="RGBA8")
+            framebuffer = gpu.types.GPUFrameBuffer(color_slots=texture)
+        except Exception:  # Can't make one: draw normally.
+            return False
+        # The frame has the region's size, so the region's matrices map onto
+        # it the same way. Its scissor is its own, from (0, 0).
+        with framebuffer.bind():
+            framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0))
+            view.draw(context)
+        view.move_frame, view.move_frame_key = (texture, framebuffer), key
+
+    shader = _shader("IMAGE")
+    gpu.state.blend_set("NONE")
+    shader.bind()
+    shader.uniform_sampler("image", view.move_frame[0])
+    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+        gpu.matrix.load_identity()
+        gpu.matrix.load_projection_matrix(Matrix.Identity(4))
+        _unit_batch("screen").draw(shader)
+    return True
+
+
+def _settle_after_move(view):
+    """Redraw normally once the window has stopped moving."""
+    if view.settle_pending:
+        return
+    view.settle_pending = True
+    pointer = view.area_pointer
+
+    def settle():
+        current = _views.get(pointer)
+        if current is None:
+            return None
+        remaining = MOVE_SETTLE_SECONDS - (time.monotonic() - current.last_move)
+        if remaining > 0:
+            return remaining
+        current.settle_pending = False
+        # The next draw sees the window still, frees the buffer and draws normally.
+        current.window_position = None
+        for _, area in space.browser_areas():
+            if area.as_pointer() == pointer:
+                area.tag_redraw()
+                return None
+        # The window was closed while moving.
+        _views.pop(pointer, None)
+        current.release_move_frame()
+        return None
+
+    bpy.app.timers.register(settle, first_interval=MOVE_SETTLE_SECONDS)
 
 
 def draw_header(self, context):
@@ -1289,10 +1428,16 @@ VIEW2D_EVENTS = (
 )
 
 
+def _clear_views():
+    for view in _views.values():
+        view.release_move_frame()
+    _views.clear()
+
+
 @bpy.app.handlers.persistent
 def _on_load_post(*_args):
     # Area pointers change with a new file, views are made again on draw.
-    _views.clear()
+    _clear_views()
 
 
 def register():
@@ -1342,8 +1487,8 @@ def unregister():
     if _draw_handle is not None:
         bpy.types.SpaceNodeEditor.draw_handler_remove(_draw_handle, "WINDOW")
         _draw_handle = None
-    for area_pointer in list(_views):
-        _views.pop(area_pointer, None)
+    _clear_views()
+    _unit_batches.clear()
     _wrap_cache.clear()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

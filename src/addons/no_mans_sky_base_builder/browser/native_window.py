@@ -4,7 +4,10 @@ Blender's Python API can't size a window or keep it on top, so this talks to
 the OS:
 
 - Windows: wm.window_new already makes the new window owned by the current
-  one, which Windows keeps above it. Only the size is set here.
+  one, which Windows keeps above it. Only the size is set here. Unlike a
+  macOS child window, an owned window moves and resizes on its own, so
+  ownership doesn't slow dragging. What does is Blender redrawing on every
+  step, which gpu_grid's move frame handles.
 - macOS: the new NSWindow gets the floating window level and hides while
   Blender isn't the active app, like a tool palette. It isn't made a child
   window: AppKit moves child windows on Blender's main thread, so dragging

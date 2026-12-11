@@ -406,15 +406,15 @@ class BrowserView:
         # Panel widths (unscaled), None until read from the store.
         self.share_panel_width = None
         self.sidebar_width = None
-        # Window move cache, see _draw_while_moving.
-        self.window_position = None
+        # Window move and resize cache, see _draw_while_moving.
+        self.window_shape = None
         self.move_frame = None
         self.move_frame_key = None
         self.last_move = 0.0
         self.settle_pending = False
 
     def release_move_frame(self):
-        # (texture, framebuffer), freed with the last reference.
+        # (texture, framebuffer, width, height), freed with the last reference.
         self.move_frame = None
         self.move_frame_key = None
 
@@ -1030,36 +1030,37 @@ def _draw_callback():
         draw_text("Asset browser error: {}".format(error), 10, 10, 12, (1, 0.4, 0.4, 1))
 
 
-# While a window is dragged, macOS and Windows have Blender redraw it on every
-# move step, before anything else runs, so the drag can only go as fast as a
-# frame draws. Nothing in the browser changes from moving it, so the first
-# move frame is drawn into an offscreen buffer and the rest copy that. Once the
-# window has been still for MOVE_SETTLE_SECONDS it gets one normal redraw, which
-# frees the buffer, so anything that changed during the drag is shown.
+# While a window is dragged or resized, macOS and Windows have Blender redraw it
+# on every step, before anything else runs, so the drag can only go as fast as
+# a frame draws. (Windows doesn't return to Blender's main loop until the mouse
+# is released.) So the first frame of a move or resize is drawn into an
+# offscreen buffer and the rest copy that. A move copies it whole. A resize
+# keeps it against the top left, where the layout starts, with the background
+# filling the rest, so the grid doesn't reflow on every step. Once the window
+# has been still for MOVE_SETTLE_SECONDS it gets one normal redraw, which frees
+# the buffer, so the new size and anything that changed during the drag is shown.
+# Resizing a docked browser's area works the same way.
 MOVE_SETTLE_SECONDS = 0.2
 
 
 def _draw_while_moving(context, view):
-    """Draw a move frame and return True, or return False for a normal draw."""
+    """Draw from the move frame and return True, or return False for a normal draw."""
     window, region = context.window, context.region
     if window is None or region is None:
         return False
-    position = (window.x, window.y)
-    moved = view.window_position is not None and position != view.window_position
-    view.window_position = position
-    if not moved:
+    width, height = region.width, region.height
+    shape = (window.x, window.y, width, height)
+    changed = view.window_shape is not None and shape != view.window_shape
+    view.window_shape = shape
+    if not changed:
         view.release_move_frame()
         return False
 
     view.last_move = time.monotonic()
     _settle_after_move(view)
-    width, height = region.width, region.height
-    key = (width, height, context.preferences.system.ui_scale)
+    key = context.preferences.system.ui_scale
     if view.move_frame is not None and view.move_frame_key != key:
-        # Resizing from a left or top edge moves the window too. Every frame
-        # differs then, so draw normally.
         view.release_move_frame()
-        return False
     if view.move_frame is None:
         # A texture and framebuffer rather than a GPUOffScreen: making an
         # offscreen unbinds the region's framebuffer, these leave it bound.
@@ -1073,16 +1074,26 @@ def _draw_while_moving(context, view):
         with framebuffer.bind():
             framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0))
             view.draw(context)
-        view.move_frame, view.move_frame_key = (texture, framebuffer), key
+        view.move_frame, view.move_frame_key = (texture, framebuffer, width, height), key
 
+    texture, _, frame_width, frame_height = view.move_frame
     shader = _shader("IMAGE")
+    if (frame_width, frame_height) == (width, height):
+        gpu.state.blend_set("NONE")
+        shader.bind()
+        shader.uniform_sampler("image", texture)
+        with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+            gpu.matrix.load_identity()
+            gpu.matrix.load_projection_matrix(Matrix.Identity(4))
+            _unit_batch("screen").draw(shader)
+        return True
+
+    # Resizing: the region's pixel matrices place the frame 1:1.
+    draw_rect(0, 0, width, height, T.BACKGROUND)
     gpu.state.blend_set("NONE")
     shader.bind()
-    shader.uniform_sampler("image", view.move_frame[0])
-    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
-        gpu.matrix.load_identity()
-        gpu.matrix.load_projection_matrix(Matrix.Identity(4))
-        _unit_batch("screen").draw(shader)
+    shader.uniform_sampler("image", texture)
+    _draw_unit("image", shader, 0, height - frame_height, frame_width, frame_height)
     return True
 
 
@@ -1102,7 +1113,7 @@ def _settle_after_move(view):
             return remaining
         current.settle_pending = False
         # The next draw sees the window still, frees the buffer and draws normally.
-        current.window_position = None
+        current.window_shape = None
         for _, area in space.browser_areas():
             if area.as_pointer() == pointer:
                 area.tag_redraw()
